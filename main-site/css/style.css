@@ -763,7 +763,7 @@ body {
   color: var(--muted-strong);
 }
 
-/* Update bar, per update-bar-spec.md. Quieter than the header, full width,
+/* Update bar, per docs/update-bar-spec.md. Quieter than the header, full width,
    tinted enough to read as a notice. */
 .update-notice {
   flex: none;

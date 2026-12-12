@@ -2,7 +2,7 @@
 
 Tic tac toe on 3×3, four in a row on 4×4 and five on 5×5, against a computer
 from Beginner to Master, between two people on one device, or between two
-devices on the same network. Every game has a seed that can be copied and
+devices, best on the same network. Every game has a seed that can be copied and
 played again, ends with an instant replay that can be shared as a link, and
 can go on a leaderboard.
 
@@ -14,22 +14,30 @@ Live at <https://oxo.uwuapps.org>. A PWA: once opened, it plays offline.
 | --- | --- |
 | `main-site/`, the PWA and its leaderboard API (`main-site/api/`) | Vercel, root directory `main-site` |
 | Database, `oxogame_*` tables | The shared uwuapps Supabase project |
-| Network games | Browser to browser over WebRTC. PeerJS's public broker introduces the two devices; nothing of ours is in between |
+| Network games | Browser to browser over WebRTC. PeerJS's public broker introduces the two devices. When they cannot reach each other directly, the guest retries through Cloudflare's TURN relay, with short-lived credentials from `main-site/api/turn.js` |
+| Relay credentials | Cloudflare Realtime TURN, key `CF_TURN_KEY_ID` |
 
 There is nothing on the VPS.
+
+**Privacy.** PeerJS's broker sees both devices' IP addresses while it pairs
+them. When the relay is used, Cloudflare also sees both IP addresses and how
+much traffic passes, never the moves: the data channel is DTLS encrypted end
+to end.
 
 ## Layout
 
 ```text
 README.md
+docs/            the specs this is built to
 migrations/      SQL to run in the Supabase SQL editor, in number order
 scripts/         pre-deploy checks and the game tests
 main-site/       the site Vercel deploys, including api/
 ```
 
-The `uwuapps-*.md`, `update-bar-spec.md` and `STUN-p2p-spec.md` files at the
-root are the specs this is built to. `main-site/README.md` covers the app
-itself.
+`docs/` holds the specs this is built to: `uwuapps-theme.md`,
+`uwuapps-retrofit-time-mode.md`, `update-bar-spec.md`, `STUN-p2p-spec.md` and
+`CFTURN-p2p-spec.md`, the relay fallback on top of the STUN one.
+`main-site/README.md` covers the app itself.
 
 ## First setup
 
@@ -37,12 +45,37 @@ itself.
    editor of the shared uwuapps project. Each is safe to run again. Never
    edit one that has been run; a change is a new numbered file.
 2. On the Vercel project (root directory `main-site`), set the variables in
-   `main-site/.env.example`: `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`.
-3. Add the domain `oxo.uwuapps.org` to the Vercel project.
-4. Deploy.
+   `main-site/.env.example`: `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`, and
+   for the relay `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` (a key made under
+   **Realtime > TURN Server** in the Cloudflare dashboard; best as team-level
+   shared variables linked to each project).
+3. Add the relay's rate limit: in the Vercel project, **Firewall > Configure >
+   New rule**. If Request Path equals `/api/turn`, then Rate Limit, keyed by
+   IP, 30 requests per 60 seconds, action Deny (429). This is the relay's cost
+   guard.
+4. Add the domain `oxo.uwuapps.org` to the Vercel project.
+5. Deploy.
 
-Without the variables the site still works in full; the API answers
-`not_configured` and every game says it is not scored.
+Without the Supabase variables the site still works in full; the API answers
+`not_configured` and every game says it is not scored. Without the Cloudflare
+ones, `/api/turn` answers 503 and network games stay STUN only, exactly as
+before the relay.
+
+## The relay: cost and emergency stop
+
+Cloudflare bills relayed data sent to clients: the first 1,000 GB a month is
+free, then $0.05 per GB. Only games whose direct path failed use it, at about
+80 MB per relayed guest-hour. Watch usage under **Realtime** in the
+Cloudflare dashboard. To switch the relay off, fastest first:
+
+1. Delete or regenerate the TURN key in the Cloudflare dashboard. Immediate.
+   To turn it back on, make a new key, update `CF_TURN_KEY_ID` and
+   `CF_TURN_API_TOKEN` in Vercel, and redeploy.
+2. Set `TURN_DISABLED` to any value in Vercel and redeploy. Keeps the key.
+   Remove it and redeploy to turn the relay back on.
+
+Either way games fall back to STUN only. Credentials already handed out keep
+working until their 4 hour TTL ends, unless the key is deleted.
 
 ## Before every deploy
 
@@ -55,6 +88,7 @@ Without the variables the site still works in full; the API answers
 node scripts/check-sw.mjs          # the worker only activates when asked
 node scripts/check-precache.mjs    # everything the app loads works offline
 node scripts/check-theme.mjs       # pre-paint script matches js/theme.js
+node scripts/check-turn.mjs        # no TURN URL or credential in the site
 node scripts/test-ai.mjs           # same seed, same game; Master unbeaten on 3x3; speed
 node scripts/test-verify.mjs       # the API's game check and turn times, without a database
 ```

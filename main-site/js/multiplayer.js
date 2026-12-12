@@ -15,8 +15,25 @@
 //
 // `ply` is the number of moves the guest saw when it acted. A message about
 // a game that has moved on since is ignored, and the next snapshot heals it.
+//
+// Joining follows CFTURN-p2p-spec.md: a direct, STUN only attempt first, and
+// if that reports unreachable, one more attempt through the Cloudflare relay.
+// The guest stays "connecting" across the switch. A relay that cannot be had
+// (switched off, rate limited, offline) ends in the same unreachable message
+// as the STUN only build.
 
-import { Host, Guest, generateCode, isValidCode, normaliseCode, CODE_LENGTH, PROTOCOL_VERSION } from "./net.js";
+import {
+  Host,
+  Guest,
+  generateCode,
+  isValidCode,
+  normaliseCode,
+  getRelayIceServers,
+  isRelayed,
+  CODE_LENGTH,
+  PROTOCOL_VERSION,
+  RELAY_TIMEOUT_MS,
+} from "./net.js";
 import * as game from "./game.js";
 import { validEnd, MAX_PLIES } from "./record.js";
 import { qrToSvg } from "./qr.js";
@@ -24,6 +41,11 @@ import { copyText, hydrateIcons, store } from "./ui.js";
 
 const HOST_CODE_KEY = "oxogame.hostCode";
 const LAST_CODE_KEY = "oxogame.lastCode";
+// sessionStorage: the code that last needed the relay, so a reconnect in this
+// tab goes straight to it instead of failing the direct path for 15 seconds.
+const RELAY_KEY = "oxogame.relayCode";
+// Relay credentials are fetched ahead while a slow direct attempt runs.
+const PREFETCH_AFTER_MS = 5000;
 const SNAPSHOT_MS = 50;
 // Silence checks and the guest's bar need nothing like the snapshot rate.
 const TICK_MS = 250;
@@ -51,6 +73,13 @@ let lastHeard = 0;
 let lastState = 0;
 let reconnects = 0;
 let wakeLock = null;
+// guest: which attempt is running, and the relay bookkeeping around it.
+let mode = "direct"; // "direct" | "relay"
+let attemptId = 0;
+let fetchingRelay = false;
+let viaRelay = false;
+let prefetch = null;
+let prefetchTimer = null;
 
 /* ---- the adapter game.js calls ---- */
 
@@ -273,7 +302,32 @@ function onHostMessage(message, from) {
 
 /* ---- joining ---- */
 
-export async function join(input) {
+const session = {
+  get(key) {
+    try {
+      return sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      sessionStorage.setItem(key, value);
+    } catch {
+      // Not remembered: the next reconnect tries direct first.
+    }
+  },
+  remove(key) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // Nothing to forget.
+    }
+  },
+};
+
+// `forceRelay` skips the direct attempt, for testing from the console.
+export async function join(input, { forceRelay = false } = {}) {
   const c = normaliseCode(input);
   if (!isValidCode(c)) {
     setNetStatus(`A code is ${CODE_LENGTH} characters.`, true);
@@ -298,18 +352,52 @@ export async function join(input) {
   $("netRetryBtn").classList.add("hidden");
   setNetStatus(navigator.onLine === false ? "Network games need a connection to pair." : `Connecting to ${c}.`);
 
+  // Skip the direct attempt if this code needed the relay last time.
+  const relayFirst = forceRelay || session.get(RELAY_KEY) === c;
+  await attempt(relayFirst ? "relay" : "direct");
+}
+
+async function attempt(next) {
+  const id = ++attemptId;
+  mode = next;
+  viaRelay = false;
+  clearTimeout(prefetchTimer);
+  const old = guest;
+  guest = null;
+  old?.close();
+
+  let iceServers; // undefined: STUN only
+  if (mode === "relay") {
+    fetchingRelay = true;
+    if (game.current()?.mode !== "network") setNetStatus("Trying another route.");
+    renderBar();
+    const pending = prefetch;
+    prefetch = null;
+    iceServers = await (pending || getRelayIceServers());
+    fetchingRelay = false;
+    if (id !== attemptId || role !== "guest") return; // left, or superseded
+    if (!iceServers) {
+      // Relay unavailable: reported exactly as the STUN only build does.
+      onGuestStatus({ status: "unreachable", relay: true });
+      return;
+    }
+  }
+
   const mine = new Guest();
   guest = mine;
   mine.addEventListener("status", ({ detail }) => {
-    if (guest === mine) onGuestStatus(detail);
+    if (guest === mine) onGuestStatus({ ...detail, relay: mode === "relay" });
   });
   mine.addEventListener("message", ({ detail }) => {
     if (guest === mine) onGuestMessage(detail.message);
   });
 
   try {
-    await mine.connect(c);
-    store.set(LAST_CODE_KEY, c);
+    await mine.connect(code, undefined, {
+      iceServers,
+      timeoutMs: mode === "relay" ? RELAY_TIMEOUT_MS : undefined,
+    });
+    store.set(LAST_CODE_KEY, code);
   } catch {
     if (guest !== mine) return;
     guest = null;
@@ -319,14 +407,50 @@ export async function join(input) {
 }
 
 const UNREACHABLE =
-  "Could not reach the other device. Both have to be on the same network: join the same wifi, or turn on a hotspot on one and join it from the other. Check the code is still the one on screen.";
+  "Could not reach the other device. Try joining the same wifi, or turn on a hotspot on one and join it from the other. Check the code is still the one on screen.";
 
-function onGuestStatus({ status, message }) {
+function onGuestStatus({ status, message, relay }) {
   const inGame = game.current()?.mode === "network";
-  if (status === "connected") {
+
+  if (status === "connecting" && mode === "direct") {
+    // Warm the relay credentials while a slow direct attempt is still running.
+    clearTimeout(prefetchTimer);
+    const mine = guest;
+    prefetchTimer = setTimeout(() => {
+      if (mode === "direct" && guest === mine && mine?.status === "connecting") prefetch = getRelayIceServers();
+    }, PREFETCH_AFTER_MS);
+  } else if (status !== "connecting") {
+    clearTimeout(prefetchTimer);
+  }
+
+  // The direct path failed: one retry through the relay, never more. The
+  // user sees "connecting" throughout, never this unreachable.
+  if (status === "unreachable" && mode === "direct") {
+    attempt("relay");
+    return;
+  }
+
+  if (status === "connecting" && relay && !inGame) {
+    setNetStatus("Trying another route.");
+  } else if (status === "connected") {
     reconnects = 0;
+    if (relay) session.set(RELAY_KEY, code);
+    else session.remove(RELAY_KEY);
+    prefetch = null;
     acquireWakeLock();
     if (!inGame) setNetStatus("Connected. Waiting for the host's game.");
+    // A relay attempt keeps the STUN entries, so a direct pair can still win.
+    const mine = guest;
+    if (relay) {
+      isRelayed(mine?.link).then((yes) => {
+        if (guest !== mine || mine.status !== "connected") return;
+        viaRelay = yes;
+        if (!game.current() || game.current().mode !== "network") {
+          setNetStatus(yes ? "Connected via relay. Waiting for the host's game." : "Connected. Waiting for the host's game.");
+        }
+        renderBar();
+      });
+    }
   } else if (status === "dropped") {
     // Probably coming back: try again quietly a few times.
     if (reconnects < 3) {
@@ -400,16 +524,25 @@ function onGuestMessage(message) {
 }
 
 function leaveGuest() {
+  attemptId++;
+  clearTimeout(prefetchTimer);
+  prefetch = null;
+  fetchingRelay = false;
   guest?.leave();
   guest = null;
   role = null;
   store.remove(LAST_CODE_KEY);
+  session.remove(RELAY_KEY);
   releaseWakeLock();
 }
 
 /* ---- both ---- */
 
 function closeAll() {
+  // A relay fetch still in flight belongs to the attempt being closed.
+  attemptId++;
+  clearTimeout(prefetchTimer);
+  fetchingRelay = false;
   host?.close();
   host = null;
   guest?.close();
@@ -444,10 +577,12 @@ function renderBar(problem) {
     const fresh = Date.now() - lastState < GUEST_STALE_MS;
     if (guest?.status === "connected" && fresh) {
       tone = "ok";
-      text = "Connected to the host";
+      text = viaRelay ? "Connected to the host via relay" : "Connected to the host";
     } else if (guest?.status === "connected") {
       tone = "warn";
       text = "The connection looks stale.";
+    } else if (fetchingRelay || (guest?.status === "connecting" && mode === "relay")) {
+      text = "Reconnecting. Trying another route.";
     } else if (guest?.status === "connecting" || guest?.status === "dropped") {
       text = "Reconnecting.";
     } else {

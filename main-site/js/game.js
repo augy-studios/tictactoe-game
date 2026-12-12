@@ -61,7 +61,7 @@ function saveSetup() {
 const PLAY_NOTES = {
   computer: "Scored on the leaderboard when the game starts while you are online.",
   local: "Two players taking turns on this device. Not scored.",
-  network: "Play someone on the same wifi, or sharing a hotspot. Scored when started online.",
+  network: "Play someone on another device, best on the same wifi or a hotspot. Scored when started online.",
 };
 
 function sizeNote(size) {

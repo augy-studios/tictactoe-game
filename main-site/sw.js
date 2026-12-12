@@ -7,7 +7,8 @@
 // What happens to each request:
 //
 //   navigation              the shell this worker owns, network if absent
-//   /api/                   not intercepted: the leaderboard needs the network
+//   /api/                   not intercepted: the leaderboard and the relay
+//                           credentials (/api/turn, a POST) need the network
 //   same origin assets      cache first
 //   Google Fonts            cache first, in a cache that outlives versions
 //   other cross origin      not intercepted (analytics, ads, and PeerJS and
@@ -31,12 +32,13 @@
 //    worker can fill its new cache from the HTTP cache's old files.
 //
 // 4. Nothing under /api/ is ever cached. A cached leaderboard or start
-//    ticket is a wrong answer, not a stale one.
+//    ticket is a wrong answer, not a stale one, and cached TURN credentials
+//    (CFTURN-p2p-spec.md) are a spending token that expires.
 //
 // 5. The computer's Web Worker (js/ai-worker.js) is precached like any other
 //    module, so the computer plays offline.
 
-const VERSION = "oxogame-v2";
+const VERSION = "oxogame-v3";
 
 const SHELL = `oxogame-shell-${VERSION}`;
 
