@@ -207,6 +207,17 @@ then check the selected pair in `chrome://webrtc-internals` or
 - Manual Vercel Firewall rule: path `/api/match`, keyed by IP, 120 requests per 60 seconds, action Deny.
 - Test: `node scripts/test-match.mjs`.
 
+## Live chat
+
+Network games (hosted codes and online matches) have chat, in the lobby and during play.
+
+- Peer to peer only, over the game's own connection, relayed by the host. Nothing is sent to or stored on a server, and it is gone when the game ends.
+- Free text up to 140 characters, run through the GFTV word filter (`js/chat-core.js`, the same lists as links.gftv.asia), links shown as `[link]`, plus one-tap quick reactions. The host cleans every message, so a modified guest cannot skip the filter for the other player.
+- Host-enforced rate limit: 3 messages in 5 seconds per player, then "Slow down a little."
+- Mute a player (this device, this session), and a chat on/off switch in Settings or in the panel (device-wide, key `uwugames.chatOff`). Off hides chat and sends nothing; the host still relays for the other player.
+- The host can remove the guest ("Remove" in the chat panel's player list). The guest sees "The host removed you from the game.", the host's code is replaced, and the removed device's peer id is refused meanwhile.
+- Test: `node scripts/test-chat.mjs`.
+
 ## Offline and updates
 
 Everything the page loads is precached, the computer's worker and the Jua

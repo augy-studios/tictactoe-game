@@ -11,6 +11,8 @@
 // PeerJS is loaded only when somebody hosts or joins, and is never cached by
 // the service worker. Everything else in the app works without it.
 
+import { makeBanList } from "./chat-host.js";
+
 const PEERJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js";
 const PEER_PREFIX = "oxogame-";
 const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXYZ23456789";
@@ -228,6 +230,7 @@ export class Host extends Connection {
     super();
     this.maxGuests = maxGuests;
     this.links = new Map(); // guest peer id -> open link
+    this.bans = makeBanList(); // removed by the host; refused until this Host is gone
   }
 
   async start(code) {
@@ -240,6 +243,14 @@ export class Host extends Connection {
 
     this.peer.on("open", () => this.refreshStatus());
     this.peer.on("connection", (link) => {
+      if (this.bans.has(link.peer)) {
+        // Before anything else, so a removed guest cannot push out the one playing.
+        link.on("open", () => {
+          link.send({ type: "kicked" });
+          link.close({ flush: true });
+        });
+        return;
+      }
       if (this.maxGuests === 1) {
         // The newcomer replaces the incumbent.
         for (const old of [...this.links.values()]) this.drop(old);
@@ -286,6 +297,22 @@ export class Host extends Connection {
   drop(link) {
     this.links.delete(link.peer);
     link.close();
+  }
+
+  // The host removes a guest: told first, then closed with a flush so it
+  // arrives, and refused if it comes back. No "leave" event; the caller knows.
+  kick(id) {
+    this.bans.ban(id);
+    const link = this.links.get(id);
+    if (!link) return;
+    try {
+      link.send({ type: "kicked" });
+    } catch {
+      // Already closing.
+    }
+    this.links.delete(id);
+    link.close({ flush: true });
+    this.refreshStatus();
   }
 
   dropAll() {

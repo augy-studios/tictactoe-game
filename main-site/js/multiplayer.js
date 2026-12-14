@@ -12,6 +12,10 @@
 //   { type: "takeback-cancel" }       guest to host, withdrawing that
 //   { type: "takeback-answer", yes }  guest to host, on the host's request
 //   { type: "ping" }                  guest to host, the guest's heartbeat
+//   { type: "chat", text }            guest to host, raw text for the host to clean
+//   { type: "chat", from, name, text } host to everyone, cleaned, names the host's own
+//   { type: "chatSlow" }              host to one guest, over the rate limit
+//   { type: "kicked" }                host to a guest it removed
 //
 // `ply` is the number of moves the guest saw when it acted. A message about
 // a game that has moved on since is ignored, and the next snapshot heals it.
@@ -41,6 +45,8 @@ import { copyText, hydrateIcons, store } from "./ui.js";
 import { MatchSearch, formatWait } from "./matchmaking.js";
 import { clientKey } from "./api.js";
 import { getSettings } from "./settings.js";
+import { makeRelay } from "./chat-host.js";
+import { initChat, syncChat, receiveChat, chatNotice } from "./chat.js";
 
 const HOST_CODE_KEY = "oxogame.hostCode";
 const LAST_CODE_KEY = "oxogame.lastCode";
@@ -99,6 +105,8 @@ let matchTimer = null;
 let joinRetryTimer = null;
 let searchClock = null;
 let retryIsSearch = false;
+// Chat: the host's filter and rate limit, one per hosting session.
+let relay = makeRelay();
 
 /* ---- the adapter game.js calls ---- */
 
@@ -215,6 +223,7 @@ async function startHosting(next, { match = null } = {}) {
     }, MATCH_HOST_WAIT_MS);
   }
 
+  relay = makeRelay();
   const mine = new Host({ maxGuests: 1 });
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
@@ -350,25 +359,93 @@ function onHostMessage(message, from) {
         else game.setTakeback(null);
       }
       break;
+    case "chat":
+      hostChat("guest", message.text, from);
+      return;
     case "bye":
-      if (matchInfo) {
-        // An online match's code is spent; the player's own code is not.
-        matchInfo = null;
-        game.endGame();
-        stopHosting();
-        return;
-      }
-      // Leaving on purpose: this code is spent, and the game with it.
-      store.remove(HOST_CODE_KEY);
-      game.endGame();
-      startHosting({ ...plan, seed: null });
-      setNetStatus("Your opponent left. Share the new code to play again.");
+      guestGone("Your opponent left. Share the new code to play again.");
       return;
     default:
       // ping, and anything this build does not know: ignored, never thrown on.
       return;
   }
   broadcast();
+}
+
+// The guest left or was removed: this code is spent, and the game with it.
+function guestGone(text) {
+  if (matchInfo) {
+    // An online match's code is spent; the player's own code is not.
+    matchInfo = null;
+    game.endGame();
+    stopHosting();
+    return;
+  }
+  store.remove(HOST_CODE_KEY);
+  game.endGame();
+  startHosting({ ...plan, seed: null });
+  setNetStatus(text);
+}
+
+/* ---- chat ---- */
+
+const SEAT_FALLBACK = { host: "Host", guest: "Guest" };
+
+// Names come from this device's own player list, never from a message.
+function seatName(seat) {
+  if (matchInfo) {
+    const p = matchInfo.players[seat === "host" ? 0 : 1];
+    if (p?.name) return p.name;
+  } else if (seat === "host" && role === "host") {
+    const own = getSettings().name;
+    if (own) return own;
+  }
+  return SEAT_FALLBACK[seat];
+}
+
+// Host only. `from` is the sender's peer id for the rate limit; the host's
+// own messages come through here too, as seat "host".
+function hostChat(seat, text, from = "host") {
+  if (role !== "host" || !host) return;
+  const verdict = relay.handle(from, text);
+  if (verdict.action === "drop") return;
+  if (verdict.action === "slow") {
+    if (seat === "host") chatNotice("Slow down a little.");
+    else host.send({ type: "chatSlow" }, from);
+    return;
+  }
+  const out = { from: seat, name: seatName(seat), text: verdict.text };
+  host.send({ type: "chat", ...out });
+  receiveChat(out, seat === "host");
+}
+
+function sendChat(text) {
+  if (role === "host") hostChat("host", text);
+  else if (role === "guest") guest?.send({ type: "chat", text });
+}
+
+function kickGuest(id) {
+  if (role !== "host" || !host?.links.has(id)) return;
+  relay.forget(id);
+  host.kick(id);
+  guestGone("You removed your opponent. Share the new code to play again.");
+}
+
+function syncChatState() {
+  let on = false;
+  let list = [];
+  if (role === "host") {
+    on = Boolean(host?.links.size);
+    list = [{ id: "host", name: seatName("host"), self: true }];
+    for (const id of host?.links.keys() ?? []) list.push({ id: "guest", name: seatName("guest"), kickId: id });
+  } else if (role === "guest") {
+    on = guest?.status === "connected";
+    list = [
+      { id: "host", name: seatName("host") },
+      { id: "guest", name: "You", self: true },
+    ];
+  }
+  syncChat({ key: role ? `${role}:${code}` : null, on, list, kickable: role === "host" });
 }
 
 /* ---- joining ---- */
@@ -605,6 +682,20 @@ function onGuestMessage(message) {
         takeback: message.takeback && { by: message.takeback.by },
       });
       renderBar();
+      return;
+    case "chat":
+      if (message.from === "host" || message.from === "guest") {
+        receiveChat(message, message.from === "guest");
+      }
+      return;
+    case "chatSlow":
+      chatNotice("Slow down a little.");
+      return;
+    case "kicked":
+      matchInfo = null;
+      leaveGuest();
+      game.endGame();
+      $("seedNote").textContent = "The host removed you from the game.";
       return;
     case "full":
       setNetStatus("That game already has two players.", true);
@@ -847,10 +938,12 @@ function tick() {
     }
   }
   if (role === "guest") renderBar();
+  syncChatState();
 }
 
 export function initMultiplayer({ joinCode } = {}) {
   game.setNet(adapter);
+  initChat({ send: sendChat, kick: kickGuest });
 
   $("joinForm").addEventListener("submit", (e) => {
     e.preventDefault();
