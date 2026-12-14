@@ -46,6 +46,7 @@ import { MatchSearch, formatWait } from "./matchmaking.js";
 import { clientKey } from "./api.js";
 import { getSettings } from "./settings.js";
 import { makeRelay } from "./chat-host.js";
+import { rememberMatch, recallMatch, forgetMatch } from "./match-resume.js";
 import { initChat, syncChat, receiveChat, chatNotice } from "./chat.js";
 
 const HOST_CODE_KEY = "oxogame.hostCode";
@@ -71,6 +72,9 @@ const MATCH_SIZE = 2;
 const MATCH_HOST_WAIT_MS = 30000;
 const MATCH_JOIN_RETRY_MS = 2000;
 const MATCH_JOIN_WINDOW_MS = 20000;
+const RESUME_RETRY_MS = 2000;
+const RESUME_WINDOW_MS = 20000;
+const DEFAULT_NOTE = "Works best with both devices on the same wifi, or one sharing a hotspot with the other.";
 const OPTION_LABELS = { board: "Board", hostPlays: "Host plays as" };
 
 const $ = (id) => document.getElementById(id);
@@ -105,6 +109,11 @@ let matchTimer = null;
 let joinRetryTimer = null;
 let searchClock = null;
 let retryIsSearch = false;
+// After a reload: hosting a match's code as an ordinary party, or rejoining it.
+// borrowedCode: this host's code is not the player's own stored one.
+let borrowedCode = false;
+let resumeUntil = 0;
+let resumeJoin = null; // { code, startedAt } for a guest rejoining after a reload
 // Chat: the host's filter and rate limit, one per hosting session.
 let relay = makeRelay();
 
@@ -181,15 +190,20 @@ function joinLink(c) {
 
 // `match`: an online match this device hosts, under the code the server gave
 // it. That code is not the player's stored host code and never replaces it.
-async function startHosting(next, { match = null } = {}) {
+//
+// `resume`: the same code reopened after a reload. From then on it is an
+// ordinary party under a code that is not the player's own.
+async function startHosting(next, { match = null, resume = null } = {}) {
   closeAll();
   role = "host";
   plan = { ...next };
   netGame = 0;
   matchInfo = match;
   retryIsSearch = false;
-  if (match) {
-    code = match.code;
+  borrowedCode = Boolean(match || resume);
+  resumeJoin = null;
+  if (match || resume) {
+    code = (match ?? { code: resume }).code;
   } else {
     code = readStored(HOST_CODE_KEY) ?? generateCode();
     store.set(HOST_CODE_KEY, code);
@@ -202,7 +216,10 @@ async function startHosting(next, { match = null } = {}) {
     $("hostQr").innerHTML = qrToSvg(joinLink(code));
   }
   $("copyLinkLabel").textContent = "Copy link";
-  $("newCodeBtn").classList.toggle("hidden", Boolean(match));
+  $("newCodeBtn").classList.toggle("hidden", borrowedCode);
+  $("netNote").textContent = resume ? `Reopened your online match: players can rejoin with code ${code}.` : DEFAULT_NOTE;
+  $("netNote").classList.toggle("hidden", Boolean(match));
+  forgetResumeUnless(code);
   $("netRetryBtn").classList.add("hidden");
   renderMatchView();
   setNetStatus(
@@ -228,6 +245,20 @@ async function startHosting(next, { match = null } = {}) {
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
     if (host !== mine) return;
+    if (detail.taken && resume) {
+      // The old tab's registration may not have expired at the broker yet.
+      if (Date.now() < resumeUntil) {
+        setNetStatus("Waiting for your old code to free up.");
+        setTimeout(() => {
+          if (host === mine && role === "host") startHosting(plan, { resume });
+        }, RESUME_RETRY_MS);
+      } else {
+        stopHosting();
+        setNetStatus(detail.message, true);
+        $("netRetryBtn").classList.add("hidden");
+      }
+      return;
+    }
     if (detail.taken && matchInfo) {
       stopHosting();
       matchProblem(detail.message);
@@ -288,6 +319,7 @@ function restartWithFreshCode() {
 }
 
 function stopHosting() {
+  forgetMatch(session);
   clearTimeout(matchTimer);
   host?.close();
   host = null;
@@ -374,7 +406,7 @@ function onHostMessage(message, from) {
 
 // The guest left or was removed: this code is spent, and the game with it.
 function guestGone(text) {
-  if (matchInfo) {
+  if (matchInfo || borrowedCode) {
     // An online match's code is spent; the player's own code is not.
     matchInfo = null;
     game.endGame();
@@ -475,7 +507,7 @@ const session = {
 };
 
 // `forceRelay` skips the direct attempt, for testing from the console.
-export async function join(input, { forceRelay = false, match = null } = {}) {
+export async function join(input, { forceRelay = false, match = null, resume = false } = {}) {
   const c = normaliseCode(input);
   if (!isValidCode(c)) {
     setNetStatus(`A code is ${CODE_LENGTH} characters.`, true);
@@ -488,6 +520,10 @@ export async function join(input, { forceRelay = false, match = null } = {}) {
   }
   if (role !== "guest" || code !== c) reconnects = 0;
   closeAll();
+  forgetResumeUnless(c);
+  if (resume) resumeJoin = { code: c, startedAt: Date.now() };
+  else if (resumeJoin?.code !== c) resumeJoin = null;
+  borrowedCode = false;
   // A retry of the same match keeps it; a typed code is never a match.
   retryIsSearch = false;
   matchInfo = match ?? (matchInfo?.role === "guest" && matchInfo.code === c ? matchInfo : null);
@@ -502,10 +538,11 @@ export async function join(input, { forceRelay = false, match = null } = {}) {
     renderMatchView();
   }
   $("netRetryBtn").classList.add("hidden");
+  $("netNote").textContent = DEFAULT_NOTE;
   setNetStatus(
     navigator.onLine === false
       ? "Network games need a connection to pair."
-      : matchInfo
+      : matchInfo || resumeJoin
         ? "Connecting to your opponent."
         : `Connecting to ${c}.`
   );
@@ -571,13 +608,14 @@ function onGuestStatus({ status, message, relay, type }) {
   const inGame = game.current()?.mode === "network";
 
   // The host of an online match may not have reached the broker yet.
-  if (status === "error" && type === "peer-unavailable" && matchInfo?.role === "guest" && !inGame) {
-    const m = matchInfo;
-    if (Date.now() - m.startedAt < MATCH_JOIN_WINDOW_MS) {
+  // The same goes for a guest rejoining after a reload: the host may be reloading too.
+  const rejoin = matchInfo?.role === "guest" ? matchInfo : resumeJoin?.code === code ? resumeJoin : null;
+  if (status === "error" && type === "peer-unavailable" && rejoin && !inGame) {
+    if (Date.now() - rejoin.startedAt < MATCH_JOIN_WINDOW_MS) {
       setNetStatus("Waiting for the host to be ready.");
       clearTimeout(joinRetryTimer);
       joinRetryTimer = setTimeout(() => {
-        if (matchInfo === m && role === "guest") join(m.code);
+        if (role === "guest" && (matchInfo === rejoin || resumeJoin === rejoin)) join(rejoin.code);
       }, MATCH_JOIN_RETRY_MS);
       return;
     }
@@ -633,6 +671,11 @@ function onGuestStatus({ status, message, relay, type }) {
     }
   } else if (status === "unreachable" || status === "error") {
     const text = status === "unreachable" ? UNREACHABLE : message;
+    if (resumeJoin && !inGame) {
+      // The rejoin did not work: the normal error, and nothing to resume next time.
+      forgetMatch(session);
+      resumeJoin = null;
+    }
     if (inGame) {
       renderBar(text);
     } else {
@@ -709,6 +752,8 @@ function onGuestMessage(message) {
 }
 
 function leaveGuest() {
+  forgetMatch(session);
+  resumeJoin = null;
   clearTimeout(joinRetryTimer);
   attemptId++;
   clearTimeout(prefetchTimer);
@@ -730,6 +775,8 @@ function matchSettings(next) {
 }
 
 function findMatch(next) {
+  forgetMatch(session);
+  resumeJoin = null;
   closeAll();
   role = null;
   matchInfo = null;
@@ -796,6 +843,15 @@ function onMatched(detail) {
     return;
   }
   const m = { code: detail.code, role: detail.role, players, settings, startedAt: Date.now() };
+  // A reload reopens it as a party; see match-resume.js.
+  rememberMatch(session, {
+    role: detail.role,
+    code: detail.code,
+    size: MATCH_SIZE,
+    players,
+    settings: detail.role === "host" ? matchSettings(matchNext) : settings,
+    plan: { size: matchNext.size, side: matchNext.side ?? null },
+  });
   if (detail.role === "host") {
     m.settings = matchSettings(matchNext);
     startHosting(matchNext, { match: m });
@@ -834,6 +890,7 @@ function renderMatchView() {
 
 // A match that did not come off: say why, and offer another search.
 function matchProblem(text) {
+  forgetMatch(session);
   retryIsSearch = true;
   setNetStatus(text, true);
   $("netRetryLabel").textContent = "Search again";
@@ -841,6 +898,21 @@ function matchProblem(text) {
 }
 
 /* ---- both ---- */
+
+// A code other than the remembered match's means a different game: forget the match.
+function forgetResumeUnless(c) {
+  const saved = recallMatch(session);
+  if (saved && saved.code !== c) forgetMatch(session);
+}
+
+// Page load: an online match from before a reload comes back as a party.
+function resumeOnlineMatch() {
+  const saved = recallMatch(session);
+  if (!saved || game.current()) return;
+  resumeUntil = Date.now() + RESUME_WINDOW_MS;
+  if (saved.role === "host") startHosting(saved.plan, { resume: saved.code });
+  else join(saved.code, { resume: true });
+}
 
 function closeAll() {
   clearTimeout(joinRetryTimer);
@@ -988,4 +1060,9 @@ export function initMultiplayer({ joinCode } = {}) {
   const initial = normaliseCode(joinCode) || readStored(LAST_CODE_KEY) || "";
   if (initial) $("joinInput").value = initial;
   hydrateIcons($("net"));
+
+  // A join link or a shared replay is what this tab was opened for.
+  const opened = normaliseCode(joinCode) || new URLSearchParams(location.search).has("watch");
+  if (opened) forgetMatch(session);
+  else resumeOnlineMatch();
 }

@@ -70,6 +70,7 @@ before the relay.
 - The longest-waiting player hosts under the code the server gave and their options apply; the guest joins that code, retrying for about 20 seconds while the host registers. A host nobody joins within 30 seconds stops and offers "Search again".
 - Migrations to run, in order: `migrations/002_uwugames_matchmaking.sql` (shared, safe to run again) and `migrations/003_oxogame_match_skill.sql`. Until 003 is applied everyone is unrated.
 - Manual Vercel Firewall rule: path `/api/match`, keyed by IP, 120 requests per 60 seconds, action Deny.
+- Reload: the tab remembers the match in sessionStorage (`oxogame.onlineMatch`, `js/match-resume.js`) for 15 minutes. After a reload the host reopens the same code as an ordinary party (its stored host code is untouched) and the guest rejoins it, retrying for about 20 seconds. A game in progress is not restored; both land in the lobby and the host's next guest starts a new game. Leaving, cancelling or a failed rejoin forgets it, and no search is started.
 - Test: `node scripts/test-match.mjs`.
 
 ## Live chat
