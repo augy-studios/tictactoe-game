@@ -196,6 +196,17 @@ To test the relay on purpose, open the console on the guest and run
 then check the selected pair in `chrome://webrtc-internals` or
 `about:webrtc`: it should have a `relay` candidate.
 
+## Online matches
+
+"Find a match" (Network, under Host a game) pairs strangers who are searching at the same time, then plays over the usual peer-to-peer pairing (STUN, then the Cloudflare relay).
+
+- A search polls `POST /api/match` (`main-site/api/match.js`, client `js/matchmaking.js`) about every 2 seconds. One queue is shared by every uwugames app, in `uwugames_matchmaking`. Matches are two players.
+- Skill first, then anyone: the server works out the player's percentile (0 to 1) from the leaderboard games that browser started (`api/_lib/skill.js`, SQL function `oxogame_match_skill`: computer games and the host side of network games; a network guest's side is not tied to a browser). No history is unrated. The window starts at plus or minus 0.1 and widens to anyone after 30 seconds.
+- The longest-waiting player hosts under the code the server gave and their options apply; the guest joins that code, retrying for about 20 seconds while the host registers. A host nobody joins within 30 seconds stops and offers "Search again".
+- Migrations to run, in order: `migrations/002_uwugames_matchmaking.sql` (shared, safe to run again) and `migrations/003_oxogame_match_skill.sql`. Until 003 is applied everyone is unrated.
+- Manual Vercel Firewall rule: path `/api/match`, keyed by IP, 120 requests per 60 seconds, action Deny.
+- Test: `node scripts/test-match.mjs`.
+
 ## Offline and updates
 
 Everything the page loads is precached, the computer's worker and the Jua

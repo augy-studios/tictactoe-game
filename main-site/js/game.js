@@ -80,6 +80,9 @@ function renderSetup() {
   $("sideGroup").classList.toggle("hidden", setup.mode === "local");
   $("sideLabel").textContent = setup.mode === "network" ? "Host plays as" : "Play as";
   $("joinForm").classList.toggle("hidden", setup.mode !== "network");
+  $("findBtn").classList.toggle("hidden", setup.mode !== "network");
+  $("findNote").classList.toggle("hidden", setup.mode !== "network");
+  $("findBtn").disabled = launching;
   $("startLabel").textContent = launching ? "Starting" : setup.mode === "network" ? "Host a game" : "Start game";
   $("startBtn").disabled = launching;
   $("playNote").textContent = PLAY_NOTES[setup.mode];
@@ -112,6 +115,13 @@ function onStart() {
     level: setup.level,
     sideChoice: setup.mode === "local" ? null : sideChoice,
   });
+}
+
+// Online match: the options this player would host with. A pasted seed is
+// left out; the server picks one for every game that is scored.
+function onFindMatch() {
+  const sideChoice = setup.side === "seed" ? null : setup.side;
+  net?.findMatch({ seed: null, size: setup.size, side: sideChoice });
 }
 
 function setLaunching(on) {
@@ -1201,6 +1211,7 @@ export function initGame({ joinCode, replayLink: shared } = {}) {
     $("seedInput").focus();
   });
   $("startBtn").addEventListener("click", onStart);
+  $("findBtn").addEventListener("click", onFindMatch);
 
   $("undoBtn").addEventListener("click", onUndo);
   $("resignBtn").addEventListener("click", onResign);

@@ -152,6 +152,11 @@
                     <span data-icon="play"></span><span id="startLabel">Start game</span>
                 </button>
 
+                <button id="findBtn" class="btn btn-quiet pill find-btn hidden" type="button">
+                    <span data-icon="search"></span>Find a match
+                </button>
+                <p id="findNote" class="field-note hidden">Play a stranger who is looking too. The longest waiting player hosts.</p>
+
                 <form id="joinForm" class="join hidden" autocomplete="off">
                     <p class="field-label"><label for="joinInput">Or join a game with a code</label></p>
                     <div class="guess">
@@ -171,11 +176,16 @@
                     <div class="qr" id="hostQr"></div>
                     <button id="copyLinkBtn" class="btn btn-quiet pill" type="button"><span data-icon="copy"></span><span id="copyLinkLabel">Copy link</span></button>
                 </div>
+                <div id="matchView" class="match-view hidden">
+                    <p class="match-badge">Online match</p>
+                    <ol id="matchPlayers" class="match-players"></ol>
+                    <p id="matchOptions" class="field-note"></p>
+                </div>
                 <p id="netStatus" class="net-status" role="status" aria-live="polite"></p>
-                <p class="field-note">Works best with both devices on the same wifi, or one sharing a hotspot with the other.</p>
+                <p id="netNote" class="field-note">Works best with both devices on the same wifi, or one sharing a hotspot with the other.</p>
                 <div class="round-actions">
                     <button id="newCodeBtn" class="btn btn-quiet pill hidden" type="button"><span data-icon="refresh"></span>New code</button>
-                    <button id="netRetryBtn" class="btn btn-primary pill hidden" type="button"><span data-icon="refresh"></span>Try again</button>
+                    <button id="netRetryBtn" class="btn btn-primary pill hidden" type="button"><span data-icon="refresh"></span><span id="netRetryLabel">Try again</span></button>
                     <button id="netCancelBtn" class="btn btn-quiet pill" type="button"><span data-icon="close"></span>Cancel</button>
                 </div>
             </section>

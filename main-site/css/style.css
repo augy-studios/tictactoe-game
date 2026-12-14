@@ -521,6 +521,16 @@ body {
 .qr .qr-fg { fill: var(--qr-dark); }
 .card .net-status { min-height: 1.5em; color: var(--ink); }
 .card .net-status.error { color: var(--error); }
+.match-view { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; }
+.match-badge {
+  font-size: 0.85rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--brand-ink);
+}
+.match-players { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.2rem; }
+.match-players li { color: var(--ink); }
+.match-players .match-host { color: var(--muted); font-size: 0.85em; }
 
 /* The replay. */
 .replay {
