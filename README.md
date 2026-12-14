@@ -82,6 +82,7 @@ Network games (hosted codes and online matches) have chat, in the lobby and duri
 - Host-enforced rate limit: 3 messages in 5 seconds per player, then "Slow down a little."
 - Mute a player (this device, this session), and a chat on/off switch in Settings or in the panel (device-wide, key `uwugames.chatOff`). Off hides chat and sends nothing; the host still relays for the other player.
 - The host can remove the guest ("Remove" in the chat panel's player list). The guest sees "The host removed you from the game.", the host's code is replaced, and the removed device's peer id is refused meanwhile.
+- Kicks also use a hidden random per-browser id (`js/player-id.js`), so a reload does not get round them. The id is not the leaderboard key and never leaves the game connection: it goes only to the host in the guest's hello.
 - Test: `node scripts/test-chat.mjs`.
 
 ## The relay: cost and emergency stop

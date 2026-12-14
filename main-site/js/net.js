@@ -12,13 +12,15 @@
 // the service worker. Everything else in the app works without it.
 
 import { makeBanList } from "./chat-host.js";
+import { getPlayerId, validPlayerId } from "./player-id.js";
 
 const PEERJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js";
 const PEER_PREFIX = "oxogame-";
 const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXYZ23456789";
 export const CODE_LENGTH = 6;
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 const CONNECT_TIMEOUT_MS = 15000;
+const HELLO_WAIT_MS = 10000;
 
 // Always passed explicitly: PeerJS's default config includes its own public
 // relay, which this app never uses.
@@ -193,6 +195,7 @@ class Connection extends EventTarget {
     });
     link.on("data", (message) => {
       if (!message || typeof message !== "object" || typeof message.type !== "string") return;
+      if (this.vet && !this.vet(link, message)) return;
       this.dispatchEvent(new CustomEvent("message", { detail: { message, from: link.peer } }));
     });
     link.on("close", finish);
@@ -231,6 +234,8 @@ export class Host extends Connection {
     this.maxGuests = maxGuests;
     this.links = new Map(); // guest peer id -> open link
     this.bans = makeBanList(); // removed by the host; refused until this Host is gone
+    this.pending = new Set(); // open links that have not said hello yet: no seat, not in any list
+    this.pids = new Map(); // seated guest peer id -> hidden player id (host only, never relayed)
   }
 
   async start(code) {
@@ -251,16 +256,7 @@ export class Host extends Connection {
         });
         return;
       }
-      if (this.maxGuests === 1) {
-        // The newcomer replaces the incumbent.
-        for (const old of [...this.links.values()]) this.drop(old);
-      } else if (this.links.size >= this.maxGuests) {
-        link.on("open", () => {
-          link.send({ type: "full" });
-          link.close({ flush: true });
-        });
-        return;
-      }
+      // Seated only once its hello shows it is not banned under a new peer id; see vet().
       this.bindLink(link);
     });
     this.peer.on("error", (error) => {
@@ -275,15 +271,55 @@ export class Host extends Connection {
   }
 
   onLinkOpen(link) {
+    this.pending.add(link);
+    // A link that never says hello is not kept.
+    setTimeout(() => {
+      if (this.pending.delete(link)) link.close();
+    }, HELLO_WAIT_MS);
+  }
+
+  // Runs on every message. The first one from a new link must be a hello; it
+  // is checked against the ban list (peer id and hidden player id) before the
+  // link takes a seat, replaces anybody or shows up in a list.
+  vet(link, message) {
+    if (this.links.get(link.peer) === link) return true;
+    if (!this.pending.has(link)) return false;
+    if (message.type !== "hello") return false;
+    this.pending.delete(link);
+    const pid = validPlayerId(message.pid);
+    if (this.bans.refuses(link.peer, pid)) {
+      this.refuse(link, "kicked");
+      return false;
+    }
+    if (this.maxGuests === 1) {
+      // The newcomer replaces the incumbent.
+      for (const old of [...this.links.values()]) this.drop(old);
+    } else if (this.links.size >= this.maxGuests) {
+      this.refuse(link, "full");
+      return false;
+    }
     this.links.set(link.peer, link);
+    if (pid) this.pids.set(link.peer, pid);
     this.dispatchEvent(new CustomEvent("join", { detail: { id: link.peer, metadata: link.metadata } }));
     this.refreshStatus();
+    return true;
+  }
+
+  refuse(link, type) {
+    try {
+      link.send({ type });
+    } catch {
+      // Already closing.
+    }
+    link.close({ flush: true });
   }
 
   onLinkClosed(link) {
+    this.pending.delete(link);
     // Links this end dropped, and links that never opened, are not in the map.
     if (this.links.get(link.peer) !== link) return;
     this.links.delete(link.peer);
+    this.pids.delete(link.peer);
     this.dispatchEvent(new CustomEvent("leave", { detail: { id: link.peer } }));
     this.refreshStatus();
   }
@@ -296,13 +332,15 @@ export class Host extends Connection {
   // Removed before closing: close() emits "close" synchronously.
   drop(link) {
     this.links.delete(link.peer);
+    this.pids.delete(link.peer);
     link.close();
   }
 
   // The host removes a guest: told first, then closed with a flush so it
   // arrives, and refused if it comes back. No "leave" event; the caller knows.
   kick(id) {
-    this.bans.ban(id);
+    this.bans.ban(id, this.pids.get(id));
+    this.pids.delete(id);
     const link = this.links.get(id);
     if (!link) return;
     try {
@@ -333,6 +371,10 @@ export class Host extends Connection {
   }
 
   close() {
+    for (const link of [...this.pending]) {
+      this.pending.delete(link);
+      link.close();
+    }
     for (const link of [...this.links.values()]) this.drop(link);
     this.destroyPeer();
     this.setStatus("idle");
@@ -380,7 +422,7 @@ export class Guest extends Connection {
     if (link !== this.link) return;
     clearTimeout(this.timer);
     this.setStatus("connected");
-    this.send({ type: "hello", v: PROTOCOL_VERSION });
+    this.send({ type: "hello", v: PROTOCOL_VERSION, pid: getPlayerId() });
   }
 
   onLinkClosed(link, everOpened) {

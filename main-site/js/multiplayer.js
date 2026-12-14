@@ -45,7 +45,7 @@ import { copyText, hydrateIcons, store } from "./ui.js";
 import { MatchSearch, formatWait } from "./matchmaking.js";
 import { clientKey } from "./api.js";
 import { getSettings } from "./settings.js";
-import { makeRelay } from "./chat-host.js";
+import { makeRelay, makeBanList, loadBannedPids, saveBannedPids, clearBannedPids } from "./chat-host.js";
 import { rememberMatch, recallMatch, forgetMatch } from "./match-resume.js";
 import { initChat, syncChat, receiveChat, chatNotice } from "./chat.js";
 
@@ -242,6 +242,10 @@ async function startHosting(next, { match = null, resume = null } = {}) {
 
   relay = makeRelay();
   const mine = new Host({ maxGuests: 1 });
+  // The same code reopened after a reload keeps its bans; any other code starts clean.
+  const banned = loadBannedPids(session, code);
+  if (banned.length) mine.bans = makeBanList(banned);
+  else clearBannedPids(session);
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
     if (host !== mine) return;
@@ -320,6 +324,7 @@ function restartWithFreshCode() {
 
 function stopHosting() {
   forgetMatch(session);
+  clearBannedPids(session);
   clearTimeout(matchTimer);
   host?.close();
   host = null;
@@ -460,6 +465,7 @@ function kickGuest(id) {
   if (role !== "host" || !host?.links.has(id)) return;
   relay.forget(id);
   host.kick(id);
+  saveBannedPids(session, code, host.bans.pids());
   guestGone("You removed your opponent. Share the new code to play again.");
 }
 
