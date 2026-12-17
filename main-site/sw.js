@@ -38,7 +38,7 @@
 // 5. The computer's Web Worker (js/ai-worker.js) is precached like any other
 //    module, so the computer plays offline.
 
-const VERSION = "oxogame-v8";
+const VERSION = "oxogame-v9";
 
 const SHELL = `oxogame-shell-${VERSION}`;
 

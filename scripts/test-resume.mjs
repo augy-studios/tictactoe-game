@@ -49,4 +49,11 @@ assert.equal(recallMatch(storage, 2000).plan.side, "o");
 forgetMatch(storage);
 assert.equal(recallMatch(storage, 2000), null);
 
+// An ordinary hosted game: no players, still reopens.
+rememberMatch(storage, { role: "host", code: "BCDFGH", size: 2, players: [], settings: {}, plan: { size: 3, side: "x" } }, 1000);
+const party = recallMatch(storage, 2000);
+assert.equal(party.players.length, 0);
+assert.equal(party.plan.side, "x");
+assert.equal(recallMatch(storage, 1000 + RESUME_MAX_AGE_MS + 1), null);
+
 console.log("test-resume: ok");

@@ -205,7 +205,7 @@ function joinLink(c) {
 //
 // `resume`: the same code reopened after a reload. From then on it is an
 // ordinary party under a code that is not the player's own.
-async function startHosting(next, { match = null, resume = null } = {}) {
+async function startHosting(next, { match = null, resume = null, plain = false } = {}) {
   closeAll();
   clearHostGone();
   role = "host";
@@ -213,7 +213,8 @@ async function startHosting(next, { match = null, resume = null } = {}) {
   netGame = 0;
   matchInfo = match;
   retryIsSearch = false;
-  borrowedCode = Boolean(match || resume);
+  // A reopened ordinary game keeps its own code, so it stays an ordinary host.
+  borrowedCode = Boolean(match || (resume && !plain));
   resumeJoin = null;
   if (match || resume) {
     code = (match ?? { code: resume }).code;
@@ -230,7 +231,7 @@ async function startHosting(next, { match = null, resume = null } = {}) {
   }
   $("copyLinkLabel").textContent = "Copy link";
   $("newCodeBtn").classList.toggle("hidden", borrowedCode);
-  $("netNote").textContent = resume ? `Reopened your online match: players can rejoin with code ${code}.` : DEFAULT_NOTE;
+  $("netNote").textContent = resume ? `Reopened your ${plain ? "game" : "online match"}. Players can rejoin with code ${code}.` : DEFAULT_NOTE;
   $("netNote").classList.toggle("hidden", Boolean(match));
   forgetResumeUnless(code);
   $("netRetryBtn").classList.add("hidden");
@@ -269,8 +270,11 @@ async function startHosting(next, { match = null, resume = null } = {}) {
       if (Date.now() < resumeUntil) {
         setNetStatus("Waiting for your old code to free up.");
         setTimeout(() => {
-          if (host === mine && role === "host") startHosting(plan, { resume });
+          if (host === mine && role === "host") startHosting(plan, { resume, plain });
         }, RESUME_RETRY_MS);
+      } else if (plain) {
+        // Could not get the old code back: carry on under a new one.
+        restartWithFreshCode();
       } else {
         stopHosting();
         setNetStatus(detail.message, true);
@@ -1022,11 +1026,25 @@ function forgetResumeUnless(c) {
 }
 
 // Page load: an online match from before a reload comes back as a party.
+// So a reload hosts this code again, as an ordinary party.
+function keepPartyForReload() {
+  if (!Number.isInteger(plan?.size)) return;
+  const m = recallMatch(session);
+  rememberMatch(session, {
+    role: "host",
+    code,
+    size: MATCH_SIZE,
+    players: m?.players ?? [],
+    settings: m?.settings ?? {},
+    plan: { size: plan.size, side: plan.side ?? null },
+  });
+}
+
 function resumeOnlineMatch() {
   const saved = recallMatch(session);
   if (!saved || game.current()) return;
   resumeUntil = Date.now() + RESUME_WINDOW_MS;
-  if (saved.role === "host") startHosting(saved.plan, { resume: saved.code });
+  if (saved.role === "host") startHosting(saved.plan, { resume: saved.code, plain: saved.players.length === 0 });
   else join(saved.code, { resume: true });
 }
 
@@ -1175,7 +1193,9 @@ export function initMultiplayer({ joinCode } = {}) {
 
   // The page is going: guests keep the code and rejoin when it reopens.
   window.addEventListener("pagehide", () => {
-    if (role === "host" && host) host.send({ type: "host-reload" });
+    if (role !== "host" || !host) return;
+    if (game.current()?.mode === "network" || host.links.size) keepPartyForReload();
+    host.send({ type: "host-reload" });
   });
 
   document.addEventListener("visibilitychange", () => {
