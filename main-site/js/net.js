@@ -62,6 +62,17 @@ export function isValidCode(input) {
   return code.length === CODE_LENGTH && [...code].every((c) => CODE_ALPHABET.includes(c));
 }
 
+/* ---- seat ---- */
+
+// Who gets the single guest seat. `held` is true once a game has started;
+// `occupied` is true while a guest link is seated. A newcomer takes a free
+// seat, replaces its own earlier link (same pid), and is told "full" otherwise.
+export function decideSeat({ seatPid = null, held = false, occupied = false, pid = null }) {
+  if (!occupied && (!held || seatPid === null)) return "seat";
+  if (pid !== null && pid === seatPid) return "replace";
+  return "full";
+}
+
 /* ---- relay ---- */
 
 // In memory only: the credentials are a spending token, never stored.
@@ -229,9 +240,11 @@ class Connection extends EventTarget {
 /* ---- host ---- */
 
 export class Host extends Connection {
-  constructor({ maxGuests = 1 } = {}) {
+  constructor({ maxGuests = 1, seatPid = null, holdSeat = false } = {}) {
     super();
     this.maxGuests = maxGuests;
+    this.seatPid = seatPid; // single-guest seat: player id of the guest who holds it
+    this.holdSeat = holdSeat; // true once a game started: the seat outlives the link
     this.links = new Map(); // guest peer id -> open link
     this.bans = makeBanList(); // removed by the host; refused until this Host is gone
     this.pending = new Set(); // open links that have not said hello yet: no seat, not in any list
@@ -286,14 +299,24 @@ export class Host extends Connection {
     if (!this.pending.has(link)) return false;
     if (message.type !== "hello") return false;
     this.pending.delete(link);
-    const pid = validPlayerId(message.pid);
+    const pid = validPlayerId(message.pid) ?? validPlayerId(link.metadata?.pid);
     if (this.bans.refuses(link.peer, pid)) {
       this.refuse(link, "kicked");
       return false;
     }
     if (this.maxGuests === 1) {
-      // The newcomer replaces the incumbent.
+      const verdict = decideSeat({ seatPid: this.seatPid, held: this.holdSeat, occupied: this.links.size > 0, pid });
+      if (verdict === "full") {
+        // The seated guest is left alone.
+        this.refuse(link, "full");
+        return false;
+      }
+      // Same player coming back, or a free seat: the old link goes.
       for (const old of [...this.links.values()]) this.drop(old);
+      if (this.seatPid !== pid) {
+        this.seatPid = pid;
+        this.dispatchEvent(new CustomEvent("seat", { detail: { pid } }));
+      }
     } else if (this.links.size >= this.maxGuests) {
       this.refuse(link, "full");
       return false;
@@ -320,6 +343,8 @@ export class Host extends Connection {
     if (this.links.get(link.peer) !== link) return;
     this.links.delete(link.peer);
     this.pids.delete(link.peer);
+    // Before a game starts the seat is first come, first served again.
+    if (this.maxGuests === 1 && !this.holdSeat) this.seatPid = null;
     this.dispatchEvent(new CustomEvent("leave", { detail: { id: link.peer } }));
     this.refreshStatus();
   }
@@ -343,6 +368,7 @@ export class Host extends Connection {
     this.pids.delete(id);
     const link = this.links.get(id);
     if (!link) return;
+    this.seatPid = null;
     try {
       link.send({ type: "kicked" });
     } catch {
@@ -355,6 +381,7 @@ export class Host extends Connection {
 
   dropAll() {
     for (const link of [...this.links.values()]) this.drop(link);
+    if (!this.holdSeat) this.seatPid = null;
     this.refreshStatus();
   }
 
@@ -375,8 +402,22 @@ export class Host extends Connection {
       this.pending.delete(link);
       link.close();
     }
-    for (const link of [...this.links.values()]) this.drop(link);
-    this.destroyPeer();
+    // Guests are told `bye` first, so they do not wait for a host that left.
+    const told = this.links.size > 0;
+    for (const link of [...this.links.values()]) {
+      this.links.delete(link.peer);
+      try {
+        link.send({ type: "bye" });
+      } catch {
+        // Already closed.
+      }
+      link.close({ flush: true });
+    }
+    // Flushed closes need the peer for a moment longer.
+    const peer = this.peer;
+    this.peer = null;
+    if (told) setTimeout(() => peer?.destroy(), 300);
+    else peer?.destroy();
     this.setStatus("idle");
   }
 }
@@ -392,7 +433,7 @@ export class Guest extends Connection {
 
   // `iceServers` left out means STUN only; the relay attempt passes the list
   // from getRelayIceServers() and a longer timeout.
-  async connect(code, metadata, { iceServers, timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
+  async connect(code, metadata = { pid: getPlayerId() }, { iceServers, timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
     const Peer = await loadPeerJs();
     this.setStatus("connecting");
 

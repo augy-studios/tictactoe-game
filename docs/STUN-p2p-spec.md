@@ -158,10 +158,18 @@ is still live. The UI should say what to do next, not describe the other device.
 
 - `new Peer(prefix + code, options)`. On `open`, status `waiting`. On
   `connection`, bind the link.
-- **Single-guest apps: a newcomer replaces the incumbent.** Remove the old link
-  from your records *before* closing it, so its close handler sees a link that is
-  no longer current and stays quiet. In PeerJS 1.5.x `DataConnection.close()`
-  emits `close` synchronously, so the order matters.
+- **Single-guest apps: the seat belongs to the guest's player id.** The guest
+  passes its stable `pid` in the `metadata` of `peer.connect` and in `hello`. The
+  host remembers the seated guest's `pid`. A newcomer with the same `pid` is a
+  reconnect or reload: it replaces the old link. A newcomer with a different
+  `pid`, or none, gets `{ type: "full" }` and a flushed close, and the seated
+  guest is left alone. Once a game has started the seat is held even while the
+  guest's link is down; before that, and with nobody connected, first come is
+  first served. Remove the old link from your records *before* closing it, so
+  its close handler sees a link that is no longer current and stays quiet. In
+  PeerJS 1.5.x `DataConnection.close()` emits `close` synchronously, so the
+  order matters. On `full` the guest stops reconnecting and says the game is
+  full.
 - **Multi-guest apps: cap the number of seats.** Tell a guest over the cap that
   the session is full, then close their link. Guests get a fresh random peer id
   on every reconnect, so if a guest should keep their seat across a reload, have
@@ -219,7 +227,9 @@ carry: objects, arrays, strings, numbers, booleans.
 | `{ type: "state", ... }` | host to guest | A full snapshot of what the guest needs to show. |
 | `{ type: "input", ... }` | guest to host | One action. Name it for the app: `command`, `move`, `answer`. |
 | `{ type: "bye" }` | guest to host | Leaving on purpose. |
-| `{ type: "full" }` | host to guest | Multi-guest only: no seat left. |
+| `{ type: "full" }` | host to guest | No seat left, or the seat is held by another player. |
+| `{ type: "bye" }` | host to guest | The host left on purpose. Guests show "Host left the game". |
+| `{ type: "host-reload" }` | host to guest | Sent on `pagehide`. Guests hang up and keep retrying the same code for about 2 minutes. |
 
 ### Rules
 
@@ -791,8 +801,9 @@ document.addEventListener("visibilitychange", () => {
       `unavailable-id`; a guest can rejoin.
 - [ ] Guest leaves on purpose: the host moves to a new code, and the old code
       now gets "Nobody is hosting with that code".
-- [ ] Single-guest mode, second guest joins: the first is replaced and the code
-      is not retired.
+- [ ] Single-guest mode, third device joins with the code: it gets "full" and
+      the seated guest is not disturbed. The seated guest reloading still
+      reclaims its seat.
 - [ ] Phone locked for a minute, then unlocked: the session reconnects or offers
       Reconnect with the code filled in.
 - [ ] Offline: the app opens and works, and pairing says it needs a connection.
